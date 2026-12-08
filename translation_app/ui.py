@@ -5,6 +5,8 @@ from __future__ import annotations
 import sys
 import threading
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 from tkinter import messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
@@ -19,6 +21,7 @@ from translation_app.config import (
     LANGUAGES,
     LANGUAGE_CODES,
     LINE,
+    MAX_PARALLEL_TRANSLATION_REQUESTS,
     MIN_WINDOW_SIZE,
     MUTED,
     PANEL,
@@ -94,21 +97,18 @@ class LanguageTranslator:
 
         brand = tk.Frame(header, bg=INK)
         brand.grid(row=0, column=0, sticky="w", padx=(42, 0), pady=16)
-        mark = tk.Canvas(brand, width=44, height=44, bg=INK, highlightthickness=0)
-        mark.pack(side="left", padx=(0, 11))
-        mark.create_oval(2, 2, 42, 42, fill="#EEF2FF", outline="")
-        mark.create_text(22, 22, text="S", fill=ACCENT_DARK, font=(FONT, 19, "bold"))
-        mark.create_oval(33, 32, 44, 43, fill="#5CD1B0", outline=INK, width=2)
-        mark.create_oval(36, 36, 38, 38, fill=INK, outline="")
-        mark.create_oval(40, 36, 42, 38, fill=INK, outline="")
+        logo_path = Path(__file__).resolve().parent / "assets" / "sharmaji-mark.png"
+        self.logo_image = tk.PhotoImage(file=str(logo_path)).subsample(30, 30)
+        tk.Label(brand, image=self.logo_image, bg=INK, bd=0).pack(side="left", padx=(0, 11))
+        self.root.iconphoto(True, self.logo_image)
         identity = tk.Frame(brand, bg=INK)
         identity.pack(side="left")
-        tk.Label(identity, text="Sharmaji", bg=INK, fg="#FFFFFF", font=(FONT, 17, "bold")).pack(anchor="w")
+        tk.Label(identity, text="𝓢𝓱𝓪𝓶𝓪𝓙𝓲", bg=INK, fg="#C38068", font=(FONT, 17, "bold")).pack(anchor="w")
         tk.Label(
             identity,
-            text="LANGUAGE STUDIO",
+            text="𝓛𝓐𝓝𝓖𝓤𝓐𝓖𝓔 𝓢𝓣𝓤𝓓𝓘𝓞",
             bg=INK,
-            fg="#AEBBD1",
+            fg="#CC384D",
             font=(FONT, 7, "bold"),
         ).pack(anchor="w", pady=(1, 0))
 
@@ -295,8 +295,10 @@ class LanguageTranslator:
         self.input_text.configure(fg="#A2ACBB")
         self.input_text.bind("<FocusIn>", self._remove_placeholder)
         self.input_text.bind("<KeyRelease>", self._on_input_change)
+        self.input_text.bind("<<Modified>>", self._on_input_modified)
         self.input_text.bind("<Control-Return>", self._on_translate_shortcut)
         self.input_text.bind("<Command-Return>", self._on_translate_shortcut)
+        self.input_text.edit_modified(False)
 
         foot = tk.Frame(card, bg=PANEL)
         foot.grid(row=2, column=0, sticky="ew", padx=18, pady=(5, 15))
@@ -465,6 +467,19 @@ class LanguageTranslator:
         if self.input_text.get("1.0", "end-1c") == "Type or paste your text here…":
             return
         self._update_character_count()
+
+    def _on_input_modified(self, _event: tk.Event | None = None) -> None:
+        """Refresh the live counter for text inserted by speech input/IME."""
+        if not self.input_text.edit_modified():
+            return
+        self.input_text.edit_modified(False)
+        if self.voice_capture_active:
+            self._update_character_count()
+            recognized_count = len(self._source_value().split())
+            if recognized_count:
+                self._set_status(f"Listening · {recognized_count} words captured", ACCENT)
+            else:
+                self._set_status("Listening · waiting for speech…", ACCENT)
 
     def _update_character_count(self) -> None:
         text = self._source_value()
@@ -658,7 +673,13 @@ class LanguageTranslator:
         self.swap_button.configure(state="disabled")
         self.clear_button.configure(state="disabled")
         self.input_text.configure(state="disabled")
-        self._set_status("Connecting to MyMemory…", ACCENT)
+        if len(chunks) > 1:
+            self._set_status(
+                f"Translating {len(chunks)} pieces (up to {MAX_PARALLEL_TRANSLATION_REQUESTS} at a time)…",
+                ACCENT,
+            )
+        else:
+            self._set_status("Connecting to MyMemory…", ACCENT)
 
         threading.Thread(
             target=self._translate_in_background,
@@ -688,14 +709,20 @@ class LanguageTranslator:
         self.voice_initial_text = self._source_value()
         self.voice_capture_active = True
         if not self.voice_initial_text.strip():
-            self._set_input_text("")
+            # Keep the actual text box empty while dictating. The placeholder is
+            # useful for typing, but can become part of the insertion target
+            # when Windows Voice Typing is activated through Win+H.
+            self.input_text.delete("1.0", "end")
+            self.input_text.configure(fg=INK)
         else:
             self.input_text.mark_set("insert", "end-1c")
             if not self.voice_initial_text[-1:].isspace():
                 self.input_text.insert("end-1c", " ")
         self.voice_baseline_text = self._source_value()
         self.input_text.mark_set("insert", "end-1c")
-        self.input_text.focus_set()
+        self.input_text.focus_force()
+        self.input_text.see("insert")
+        self.input_text.update_idletasks()
 
         self.translate_button.configure(state="disabled")
         self.voice_button.configure(
@@ -712,7 +739,7 @@ class LanguageTranslator:
         self.swap_button.configure(state="disabled")
         self.clear_button.configure(state="disabled")
         self._set_status("Opening voice typing — speak now (Win+H if needed)", ACCENT)
-        self.root.after(300, self._open_voice_typing)
+        self.root.after(500, self._open_voice_typing)
 
     def _open_voice_typing(self) -> None:
         if not self.voice_capture_active:
@@ -752,17 +779,25 @@ class LanguageTranslator:
         source: str,
         target: str,
     ) -> None:
-        translated: list[str] = []
+        translated = [""] * len(chunks)
         try:
-            for index, chunk in enumerate(chunks):
-                if len(chunks) > 1:
-                    self.root.after(
-                        0,
-                        lambda current=index + 1, total=len(chunks): self._set_status(
-                            f"Translating piece {current} of {total}…", ACCENT
-                        ),
-                    )
-                translated.append(self.translator.translate_chunk(chunk, source, target))
+            workers = min(MAX_PARALLEL_TRANSLATION_REQUESTS, len(chunks))
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                requests = {
+                    executor.submit(self.translator.translate_chunk, chunk, source, target): index
+                    for index, chunk in enumerate(chunks)
+                }
+                completed = 0
+                for request in as_completed(requests):
+                    translated[requests[request]] = request.result()
+                    completed += 1
+                    if len(chunks) > 1:
+                        self.root.after(
+                            0,
+                            lambda current=completed, total=len(chunks): self._set_status(
+                                f"Translated {current} of {total} pieces…", ACCENT
+                            ),
+                        )
             result = "".join(
                 part + (separators[index] if index < len(separators) else "")
                 for index, part in enumerate(translated)

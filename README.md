@@ -18,6 +18,8 @@ main.py
 requirements.txt
 translation_app/
 ├── __init__.py
+├── assets/
+│   └── sharmaji-mark.png
 ├── config.py
 ├── ui.py
 └── services/
